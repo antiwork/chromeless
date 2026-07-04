@@ -25,6 +25,8 @@ Everything is a keystroke (also listed on the start page and in the menu bar):
 | `⌘drag` | Move the window from anywhere |
 | `⌃⌘F` | Fullscreen (YouTube's own ⛶ button works too) |
 | `⇧⌘S` | Snapshot the page as PNG → Desktop |
+| `⌥⇧⌘S` | Snapshot the whole page, top to bottom → Desktop |
+| `⇧⌘P` | Export the whole page as PDF |
 | `⌘P` | Pin the window above everything |
 | `⌘[` / `⌘]` | Back / forward (two-finger swipe also works) |
 | `Esc` | Bail out — back to the start page (`⌘[` returns) |
@@ -37,14 +39,16 @@ The traffic-light buttons exist but stay invisible — hover the top-left corner
 
 ## CLI screenshot mode
 
-Chromeless doubles as a webpage-to-PNG tool:
+Chromeless doubles as a webpage-to-PNG (or PDF) tool:
 
 ```sh
 ./Chromeless.app/Contents/MacOS/Chromeless https://example.com --snap shot.png --size 1440x900
 ./Chromeless.app/Contents/MacOS/Chromeless localhost:3000 --snap dev.png --wait 3
+./Chromeless.app/Contents/MacOS/Chromeless example.com --snap page.png --full
+./Chromeless.app/Contents/MacOS/Chromeless example.com --snap page.pdf
 ```
 
-It loads the page, waits for it to settle, writes a Retina PNG, and exits.
+It loads the page, waits for it to settle, writes a Retina PNG, and exits. `--full` captures the whole page, top to bottom, not just the viewport; point `--snap` at a `.pdf` path and it writes a vector PDF of the whole page instead.
 
 ## Notes
 

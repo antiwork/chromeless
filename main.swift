@@ -11,9 +11,11 @@
 //
 // CLI screenshot mode:
 //   chromeless https://example.com --snap out.png --size 1440x900 --wait 2
+//   chromeless https://example.com --snap page.png --full   (or --snap page.pdf)
 
 import Cocoa
 import Security
+import UniformTypeIdentifiers
 import WebKit
 
 // MARK: - Passkey capability
@@ -53,7 +55,7 @@ func smartURL(_ input: String) -> URL? {
 
 // MARK: - Launch options
 
-struct SnapJob { let path: String; let wait: TimeInterval }
+struct SnapJob { let path: String; let wait: TimeInterval; let full: Bool }
 
 struct LaunchOptions {
     var url: URL? = nil
@@ -65,6 +67,7 @@ func parseLaunchOptions() -> LaunchOptions {
     var opts = LaunchOptions()
     var snapPath: String? = nil
     var wait: TimeInterval = 1.0
+    var full = false
     let args = Array(CommandLine.arguments.dropFirst())
     var i = 0
     while i < args.count {
@@ -75,13 +78,16 @@ func parseLaunchOptions() -> LaunchOptions {
             chromeless — the browser that isn't there
 
             usage: chromeless [url] [options]
-              --snap <path>     load the page, save a PNG of it, and quit
+              --snap <path>     load the page, save a PNG (or PDF) of it, and quit
+              --full            capture the whole page, top to bottom, not just the viewport
               --size <WxH>      window size in points (e.g. 1440x900)
               --wait <seconds>  extra settle time before --snap (default 1.0)
 
             examples:
               chromeless youtube.com
               chromeless localhost:3000 --snap shot.png --size 1280x800
+              chromeless example.com --snap page.png --full
+              chromeless example.com --snap page.pdf
             """)
             exit(0)
         case "--snap":
@@ -96,6 +102,8 @@ func parseLaunchOptions() -> LaunchOptions {
         case "--wait":
             i += 1
             if i < args.count { wait = Double(args[i]) ?? 1.0 }
+        case "--full":
+            full = true
         default:
             if a.hasPrefix("-") {
                 fputs("chromeless: ignoring unknown option \(a)\n", stderr)
@@ -107,7 +115,7 @@ func parseLaunchOptions() -> LaunchOptions {
     }
     if let p = snapPath {
         let abs = p.hasPrefix("/") ? p : FileManager.default.currentDirectoryPath + "/" + p
-        opts.snap = SnapJob(path: abs, wait: wait)
+        opts.snap = SnapJob(path: abs, wait: wait, full: full)
     }
     return opts
 }
@@ -518,16 +526,71 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    // Full-page captures go through WebKit's PDF renderer, which draws the whole
+    // document — every scrolled-away pixel — not just the viewport. A .pdf path
+    // keeps the vector PDF; .png rasterizes it at Retina scale.
+    private func capturePDF(_ completion: @escaping (Data?) -> Void) {
+        webView.createPDF { result in completion(try? result.get()) }
+    }
+
+    private func writeFullPagePNG(_ pdf: Data, to path: String) -> (Int, Int)? {
+        guard let rep = NSPDFImageRep(data: pdf) else { return nil }
+        let bounds = rep.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        // WebKit emits the PDF at half the view's point size, so scale back up to
+        // the view's Retina density — dialed down just enough to keep mile-long
+        // pages rasterizable.
+        let density = (window?.backingScaleFactor ?? 2) * max(1, webView.bounds.width / bounds.width)
+        let scale = min(density, 20000 / max(bounds.width, bounds.height))
+        let w = Int((bounds.width * scale).rounded()), h = Int((bounds.height * scale).rounded())
+        guard w > 0, h > 0,
+              let bitmap = NSBitmapImageRep(
+                  bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: bitmap)
+        else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        rep.draw(in: NSRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = bitmap.representation(using: .png, properties: [:]),
+              (try? data.write(to: URL(fileURLWithPath: path))) != nil
+        else { return nil }
+        return (w, h)
+    }
+
     private func runSnapJob(_ job: SnapJob) {
         DispatchQueue.main.asyncAfter(deadline: .now() + job.wait) { [weak self] in
             guard let self else { exit(3) }
-            self.webView.takeSnapshot(with: nil) { image, error in
-                guard let image, let dims = self.writePNG(from: image, to: job.path) else {
-                    fputs("chromeless: snapshot failed: \(error?.localizedDescription ?? "could not write PNG")\n", stderr)
-                    exit(3)
+            if job.path.lowercased().hasSuffix(".pdf") {
+                self.capturePDF { data in
+                    guard let data, (try? data.write(to: URL(fileURLWithPath: job.path))) != nil else {
+                        fputs("chromeless: snapshot failed: could not write PDF\n", stderr)
+                        exit(3)
+                    }
+                    print("saved \(job.path) (full-page PDF)")
+                    exit(0)
                 }
-                print("saved \(job.path) (\(dims.0)x\(dims.1) px)")
-                exit(0)
+            } else if job.full {
+                self.capturePDF { data in
+                    guard let data, let dims = self.writeFullPagePNG(data, to: job.path) else {
+                        fputs("chromeless: snapshot failed: could not write PNG\n", stderr)
+                        exit(3)
+                    }
+                    print("saved \(job.path) (\(dims.0)x\(dims.1) px, full page)")
+                    exit(0)
+                }
+            } else {
+                self.webView.takeSnapshot(with: nil) { image, error in
+                    guard let image, let dims = self.writePNG(from: image, to: job.path) else {
+                        fputs("chromeless: snapshot failed: \(error?.localizedDescription ?? "could not write PNG")\n", stderr)
+                        exit(3)
+                    }
+                    print("saved \(job.path) (\(dims.0)x\(dims.1) px)")
+                    exit(0)
+                }
             }
         }
     }
@@ -551,18 +614,52 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
     @objc func zoomOutPage(_ sender: Any?) { webView.pageZoom = max(webView.pageZoom / 1.1, 0.25) }
     @objc func resetZoom(_ sender: Any?) { webView.pageZoom = 1.0 }
 
-    @objc func saveSnapshot(_ sender: Any?) {
+    private func desktopSnapshotPath(suffix: String) -> (name: String, path: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let name = "chromeless \(formatter.string(from: Date())).png"
+        let name = "chromeless \(formatter.string(from: Date()))\(suffix)"
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
-        let path = desktop.appendingPathComponent(name).path
+        return (name, desktop.appendingPathComponent(name).path)
+    }
+
+    @objc func saveSnapshot(_ sender: Any?) {
+        let (name, path) = desktopSnapshotPath(suffix: ".png")
         webView.takeSnapshot(with: nil) { [weak self] image, _ in
             guard let self else { return }
             if let image, self.writePNG(from: image, to: path) != nil {
                 self.showToast("Saved “\(name)” to Desktop")
             } else {
                 self.showToast("Snapshot failed")
+            }
+        }
+    }
+
+    @objc func saveFullSnapshot(_ sender: Any?) {
+        let (name, path) = desktopSnapshotPath(suffix: " (full page).png")
+        capturePDF { [weak self] data in
+            guard let self else { return }
+            if let data, self.writeFullPagePNG(data, to: path) != nil {
+                self.showToast("Saved “\(name)” to Desktop")
+            } else {
+                self.showToast("Snapshot failed")
+            }
+        }
+    }
+
+    @objc func exportPDF(_ sender: Any?) {
+        guard let window else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        let title = (webView.title ?? "").replacingOccurrences(of: "/", with: "-")
+        panel.nameFieldStringValue = (title.isEmpty ? "chromeless" : title) + ".pdf"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK, let url = panel.url else { return }
+            self.capturePDF { data in
+                guard let data, (try? data.write(to: url)) != nil else {
+                    self.showToast("PDF export failed")
+                    return
+                }
+                self.showToast("Exported “\(url.lastPathComponent)”")
             }
         }
     }
@@ -781,6 +878,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let snap = fileMenu.addItem(withTitle: "Save Snapshot to Desktop",
                                     action: #selector(BrowserWindowController.saveSnapshot(_:)), keyEquivalent: "s")
         snap.keyEquivalentModifierMask = [.command, .shift]
+        let fullSnap = fileMenu.addItem(withTitle: "Save Full-Page Snapshot to Desktop",
+                                        action: #selector(BrowserWindowController.saveFullSnapshot(_:)), keyEquivalent: "s")
+        fullSnap.keyEquivalentModifierMask = [.command, .shift, .option]
+        let exportPDF = fileMenu.addItem(withTitle: "Export Page as PDF…",
+                                         action: #selector(BrowserWindowController.exportPDF(_:)), keyEquivalent: "p")
+        exportPDF.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(withTitle: "File", action: nil, keyEquivalent: "").submenu = fileMenu
